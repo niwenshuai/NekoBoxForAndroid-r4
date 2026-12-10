@@ -1,0 +1,258 @@
+diff --git a/android_session.h b/android_session.h
+new file mode 100644
+index 0000000..18c6208
+--- /dev/null
++++ b/android_session.h
+@@ -0,0 +1,108 @@
++#ifndef UDP2RAW_ANDROID_SESSION_H
++#define UDP2RAW_ANDROID_SESSION_H
++
++#include <fstream>
++#include <sstream>
++
++static pid_t android_owner_pid;
++static std::string android_owner_start;
++static int android_lease_fd = -1;
++static std::string android_session_dir;
++static std::string android_rule_args;
++static bool android_rule_added;
++static ev_timer android_owner_timer;
++
++static std::string android_process_start(pid_t pid) {
++    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
++    std::string line;
++    if (!std::getline(stat, line)) return "";
++    const auto end = line.find_last_of(')');
++    if (end == std::string::npos) return "";
++    std::istringstream fields(line.substr(end + 1));
++    std::string value;
++    // Field 22 is the start time. The fields after the name begin at field 3.
++    for (int i = 3; i <= 22; ++i) {
++        if (!(fields >> value)) return "";
++    }
++    return value;
++}
++
++static void android_cleanup_session() {
++    if (android_rule_added) {
++        const std::string cmd = "/system/bin/iptables -w 5 -D INPUT " + android_rule_args;
++        system(cmd.c_str());
++    }
++    if (!android_session_dir.empty()) {
++        unlink((android_session_dir + "/config").c_str());
++        unlink((android_session_dir + "/log").c_str());
++        rmdir(android_session_dir.c_str());
++    }
++}
++
++static bool android_lease_held() {
++    struct flock lock {};
++    lock.l_type = F_WRLCK;
++    lock.l_whence = SEEK_SET;
++    return fcntl(android_lease_fd, F_GETLK, &lock) == 0 &&
++        lock.l_type == F_WRLCK && lock.l_pid == android_owner_pid;
++}
++
++static void android_check_owner(EV_P_ ev_timer *timer, int events) {
++    if (!android_lease_held() || android_process_start(android_owner_pid) != android_owner_start) myexit(0);
++}
++
++static void android_attach_session(struct ev_loop *loop) {
++    const char *owner = getenv("NEKO_UDP2RAW_OWNER_PID");
++    const char *directory = getenv("NEKO_UDP2RAW_SESSION");
++    const char *lease = getenv("NEKO_UDP2RAW_LEASE");
++    if (owner == nullptr && directory == nullptr && lease == nullptr) return;
++
++    const std::string prefix = "/data/nekobox-udp2raw/session.";
++    const std::string path = directory == nullptr ? "" : directory;
++    const std::string allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
++    const auto iface = std::string(dev);
++    const auto address = std::string(remote_addr.get_ip());
++    struct in_addr parsed_address {};
++    char *end = nullptr;
++    const long pid = owner == nullptr ? 0 : strtol(owner, &end, 10);
++    if (program_mode != client_mode || raw_mode != mode_faketcp || geteuid() != 0 ||
++        pid < 2 || pid > INT32_MAX || lease == nullptr || end == nullptr || *end != '\0' ||
++        path.compare(0, prefix.size(), prefix) != 0 || path.size() != prefix.size() + 8 ||
++        path.find_first_not_of(allowed, prefix.size()) != std::string::npos ||
++        iface.empty() || iface.find_first_not_of(allowed + "_.-") != std::string::npos ||
++        inet_pton(AF_INET, address.c_str(), &parsed_address) != 1 ||
++        source_port < 1 || source_port > 65535) {
++        mylog(log_error, "Invalid NekoBox FakeTCP session\n");
++        myexit(1);
++    }
++    android_session_dir = path;
++    atexit(android_cleanup_session);
++    // udp2raw has already read this file, so the key need not remain on disk.
++    unlink((path + "/config").c_str());
++
++    android_owner_pid = static_cast<pid_t>(pid);
++    android_owner_start = android_process_start(android_owner_pid);
++    if (android_owner_start.empty()) myexit(1);
++    android_lease_fd = open(lease, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++    struct stat lease_info {};
++    if (android_lease_fd < 0 || fstat(android_lease_fd, &lease_info) != 0 ||
++        !S_ISREG(lease_info.st_mode) || !android_lease_held()) {
++        mylog(log_error, "Missing the NekoBox FakeTCP session lock\n");
++        myexit(1);
++    }
++
++    android_rule_args = "-i " + iface + " -p tcp -s " + address +
++        " --sport " + std::to_string(remote_addr.get_port()) +
++        " --dport " + std::to_string(source_port) +
++        " -m comment --comment nekobox-udp2raw-" + std::to_string(getpid()) + " -j DROP";
++    const std::string cmd = "/system/bin/iptables -w 5 -I INPUT 1 " + android_rule_args;
++    if (system(cmd.c_str()) != 0) {
++        mylog(log_error, "Cannot install NekoBox FakeTCP input rule\n");
++        myexit(1);
++    }
++    android_rule_added = true;
++    ev_timer_init(&android_owner_timer, android_check_owner, 0.5, 0.5);
++    ev_timer_start(loop, &android_owner_timer);
++}
++
++#endif
+diff --git a/common.cpp b/common.cpp
+index 3d822ba..ddf65ed 100644
+--- a/common.cpp
++++ b/common.cpp
+@@ -839,11 +839,13 @@ void myexit(int a) {
+         printf("%s\n", RESET);
+ #ifdef UDP2RAW_LINUX
+     if (keep_thread_running) {
++#ifndef __ANDROID__
+         if (pthread_cancel(keep_thread)) {
+             mylog(log_warn, "pthread_cancel failed\n");
+         } else {
+             mylog(log_info, "pthread_cancel success\n");
+         }
++#endif
+     }
+     clear_iptables_rule();
+ #endif
+diff --git a/encrypt.cpp b/encrypt.cpp
+index 8fea0e4..8f2c3a9 100644
+--- a/encrypt.cpp
++++ b/encrypt.cpp
+@@ -92,21 +92,17 @@ int my_init_keys(const char *user_passwd, int is_client) {
+             // nop
+         }
+ 
+-        assert(hkdf_sha256_expand(pbkdf2_output1, 32, (unsigned char *)info_cipher_encrypt, strlen(info_cipher_encrypt), cipher_key_encrypt, cipher_key_len) == 0);
+-        assert(hkdf_sha256_expand(pbkdf2_output1, 32, (unsigned char *)info_cipher_decrypt, strlen(info_cipher_decrypt), cipher_key_decrypt, cipher_key_len) == 0);
+-        assert(hkdf_sha256_expand(pbkdf2_output1, 32, (unsigned char *)info_hmac_encrypt, strlen(info_hmac_encrypt), hmac_key_encrypt, hmac_key_len) == 0);
+-        assert(hkdf_sha256_expand(pbkdf2_output1, 32, (unsigned char *)info_hmac_decrypt, strlen(info_hmac_decrypt), hmac_key_decrypt, hmac_key_len) == 0);
+-
+-        const char *gro_info = "gro";
+-        assert(hkdf_sha256_expand(pbkdf2_output1, 32, (unsigned char *)gro_info, strlen(gro_info), (unsigned char *)gro_xor, 256) == 0);
++        const unsigned char gro_info[] = "gro";
++        if (hkdf_sha256_expand(pbkdf2_output1, 32, (const unsigned char *)info_cipher_encrypt, strlen(info_cipher_encrypt), cipher_key_encrypt, cipher_key_len) != 0 ||
++            hkdf_sha256_expand(pbkdf2_output1, 32, (const unsigned char *)info_cipher_decrypt, strlen(info_cipher_decrypt), cipher_key_decrypt, cipher_key_len) != 0 ||
++            hkdf_sha256_expand(pbkdf2_output1, 32, (const unsigned char *)info_hmac_encrypt, strlen(info_hmac_encrypt), hmac_key_encrypt, hmac_key_len) != 0 ||
++            hkdf_sha256_expand(pbkdf2_output1, 32, (const unsigned char *)info_hmac_decrypt, strlen(info_hmac_decrypt), hmac_key_decrypt, hmac_key_len) != 0 ||
++            hkdf_sha256_expand(pbkdf2_output1, 32, gro_info, sizeof(gro_info) - 1, (unsigned char *)gro_xor, 256) != 0) {
++            mylog(log_fatal, "could not derive session keys\n");
++            myexit(-1);
++        }
+     }
+ 
+-    print_binary_chars(normal_key, 16);
+-    print_binary_chars((char *)hmac_key_encrypt, hmac_key_len);
+-    print_binary_chars((char *)hmac_key_decrypt, hmac_key_len);
+-    print_binary_chars((char *)cipher_key_encrypt, cipher_key_len);
+-    print_binary_chars((char *)cipher_key_decrypt, cipher_key_len);
+-
+     return 0;
+ }
+ /*
+diff --git a/main.cpp b/main.cpp
+index d2d0802..3d4b497 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -7,6 +7,10 @@
+ #include "encrypt.h"
+ #include "fd_manager.h"
+ 
++#ifdef __ANDROID__
++#include "android_session.h"
++#endif
++
+ void sigpipe_cb(struct ev_loop *l, ev_signal *w, int revents) {
+     mylog(log_info, "got sigpipe, ignored");
+ }
+@@ -55,6 +59,9 @@ int main(int argc, char *argv[]) {
+ 
+         ev_signal_init(&signal_watcher_sigint, sigint_cb, SIGINT);
+         ev_signal_start(loop, &signal_watcher_sigint);
++#ifdef __ANDROID__
++        android_attach_session(loop);
++#endif
+     } else {
+ #ifdef UDP2RAW_LINUX
+         signal(SIGINT, signal_handler);
+diff --git a/misc.cpp b/misc.cpp
+index 737c9be..8ee5777 100644
+--- a/misc.cpp
++++ b/misc.cpp
+@@ -337,13 +337,6 @@ void process_arg(int argc, char *argv[])  // process all options
+         }
+     }
+ 
+-    mylog(log_info, "argc=%d ", argc);
+-
+-    for (i = 0; i < argc; i++) {
+-        log_bare(log_info, "%s ", argv[i]);
+-    }
+-    log_bare(log_info, "\n");
+-
+     // string dummy="";
+     for (i = +1; i < argc; i++) {
+         if (argv[i][0] != '-') continue;
+@@ -718,7 +711,6 @@ void process_arg(int argc, char *argv[])  // process all options
+     log_bare(log_info, "cipher_mode=%s ", cipher_mode_tostring[cipher_mode]);
+     log_bare(log_info, "auth_mode=%s ", auth_mode_tostring[auth_mode]);
+ 
+-    log_bare(log_info, "key=%s ", key_string);
+ 
+     log_bare(log_info, "local_addr=%s ", local_addr.get_str());
+     log_bare(log_info, "remote_addr=%s ", remote_addr.get_str());
+diff --git a/network.cpp b/network.cpp
+index bd01964..26b59fb 100644
+--- a/network.cpp
++++ b/network.cpp
+@@ -381,6 +381,13 @@ int init_raw_socket() {
+             myexit(1);
+         }
+ 
++        // A rooted Android VPN may otherwise route raw packets into its own TUN.
++        if (dev[0] != '\0' &&
++            setsockopt(raw_send_fd, SOL_SOCKET, SO_BINDTODEVICE, dev, strlen(dev) + 1) != 0) {
++            mylog(log_fatal, "Failed to bind raw transmit socket to %s: %s\n", dev, strerror(errno));
++            myexit(1);
++        }
++
+         /*ETH_P_IP
+         int one = 1;
+         const int *val = &one;
+@@ -445,7 +452,7 @@ int init_raw_socket() {
+             bind_address.sll_protocol = htons(ETH_P_IPV6);
+         bind_address.sll_ifindex = index;
+ 
+-        if (bind(raw_recv_fd, (struct sockaddr *)&bind_address, sizeof(bind_address)) == -1) {
++        if (::bind(raw_recv_fd, (struct sockaddr *)&bind_address, sizeof(bind_address)) == -1) {
+             mylog(log_fatal, "bind to dev [%s] failed\n", dev);
+             myexit(1);
+         }
+diff --git a/server.cpp b/server.cpp
+index a117a48..27678f4 100644
+--- a/server.cpp
++++ b/server.cpp
+@@ -650,7 +650,7 @@ int server_event_loop() {
+     // temp_bind_addr.sin_port = local_addr.get_port();
+     // temp_bind_addr.sin_addr.s_addr = local_addr.inner.ipv4.sin_addr.s_addr;
+ 
+-    if (bind(bind_fd, (struct sockaddr *)&local_addr.inner, local_addr.get_len()) != 0) {
++    if (::bind(bind_fd, (struct sockaddr *)&local_addr.inner, local_addr.get_len()) != 0) {
+         mylog(log_fatal, "bind fail\n");
+         myexit(-1);
+     }

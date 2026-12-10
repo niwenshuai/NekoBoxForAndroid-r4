@@ -1,0 +1,178 @@
+diff --git a/common/tls/client.go b/common/tls/client.go
+index 991e8f1b..24a0c720 100644
+--- a/common/tls/client.go
++++ b/common/tls/client.go
+@@ -83,6 +83,12 @@ func NewClientWithOptions(options ClientOptions) (Config, error) {
+ 	if !options.Options.Enabled {
+ 		return nil, nil
+ 	}
++	if len(options.Options.CertificateSHA256) > 0 &&
++		(options.Options.Engine != "" && options.Options.Engine != C.TLSEngineGo ||
++			options.Options.UTLS != nil && options.Options.UTLS.Enabled ||
++			options.Options.Reality != nil && options.Options.Reality.Enabled) {
++		return nil, E.New("certificate_sha256 requires the standard Go TLS engine")
++	}
+ 	if !options.KTLSCompatible {
+ 		if options.Options.KernelTx {
+ 			options.Logger.Warn("enabling kTLS TX in current scenarios will definitely reduce performance, please checkout https://sing-box.sagernet.org/configuration/shared/tls/#kernel_tx")
+diff --git a/common/tls/std_client.go b/common/tls/std_client.go
+index 64a6e302..b0a73cd7 100644
+--- a/common/tls/std_client.go
++++ b/common/tls/std_client.go
+@@ -143,6 +143,33 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
+ 			return VerifyPublicKeySHA256(options.CertificatePublicKeySHA256, rawCerts)
+ 		}
+ 	}
++	if len(options.CertificateSHA256) > 0 {
++		for _, pin := range options.CertificateSHA256 {
++			if len(pin) != sha256.Size {
++				return nil, E.New("certificate_sha256 must be a 32-byte SHA-256 fingerprint")
++			}
++		}
++		// ChromeParrot carries VerifyPeerCertificate across to uTLS. Disable resumption
++		// for pinned certificates so that every handshake runs the callback.
++		tlsConfig.SessionTicketsDisabled = true
++		verifyPublicKey := tlsConfig.VerifyPeerCertificate
++		tlsConfig.VerifyPeerCertificate = func(rawCerts [][]byte, chains [][]*x509.Certificate) error {
++			if verifyPublicKey != nil {
++				if err := verifyPublicKey(rawCerts, chains); err != nil {
++					return err
++				}
++			}
++			if len(rawCerts) > 0 {
++				fingerprint := sha256.Sum256(rawCerts[0])
++				for _, pin := range options.CertificateSHA256 {
++					if bytes.Equal(pin, fingerprint[:]) {
++						return nil
++					}
++				}
++			}
++			return E.New("no certificate matches the pinned SHA-256 fingerprint")
++		}
++	}
+ 	if len(options.ALPN) > 0 {
+ 		tlsConfig.NextProtos = options.ALPN
+ 	}
+diff --git a/option/rule_action.go b/option/rule_action.go
+index 9fbd7caf..afd12b66 100644
+--- a/option/rule_action.go
++++ b/option/rule_action.go
+@@ -294,8 +294,9 @@ func (r *RejectActionOptions) UnmarshalJSON(bytes []byte) error {
+ }
+ 
+ type RouteActionSniff struct {
+-	Sniffer badoption.Listable[string] `json:"sniffer,omitempty" enum:"tls,http,quic,dns,stun,bittorrent,dtls,ssh,rdp,ntp"`
+-	Timeout badoption.Duration         `json:"timeout,omitempty"`
++	OverrideDestination bool                       `json:"override_destination,omitempty"`
++	Sniffer             badoption.Listable[string] `json:"sniffer,omitempty" enum:"tls,http,quic,dns,stun,bittorrent,dtls,ssh,rdp,ntp"`
++	Timeout             badoption.Duration         `json:"timeout,omitempty"`
+ }
+ 
+ type RouteActionResolve struct {
+diff --git a/option/tls.go b/option/tls.go
+index 5c807d67..9834c9d4 100644
+--- a/option/tls.go
++++ b/option/tls.go
+@@ -118,6 +118,7 @@ type OutboundTLSOptions struct {
+ 	Certificate                badoption.Listable[string]          `json:"certificate,omitempty"`
+ 	CertificatePath            string                              `json:"certificate_path,omitempty"`
+ 	CertificatePublicKeySHA256 badoption.Listable[[]byte]          `json:"certificate_public_key_sha256,omitempty"`
++	CertificateSHA256          badoption.Listable[[]byte]          `json:"certificate_sha256,omitempty"`
+ 	ClientCertificate          badoption.Listable[string]          `json:"client_certificate,omitempty"`
+ 	ClientCertificatePath      string                              `json:"client_certificate_path,omitempty"`
+ 	ClientKey                  badoption.Listable[string]          `json:"client_key,omitempty"`
+diff --git a/protocol/hysteria2/outbound.go b/protocol/hysteria2/outbound.go
+index 83768102..53cf321d 100644
+--- a/protocol/hysteria2/outbound.go
++++ b/protocol/hysteria2/outbound.go
+@@ -46,6 +46,34 @@ type Outbound struct {
+ 	client *hysteria2.Client
+ }
+ 
++// DialPreparation lets Android start an app-managed transport on its first use.
++type DialPreparation interface {
++	PrepareUDP2Raw(port int32) error
++}
++
++type preparedDialer struct {
++	N.Dialer
++	prepare DialPreparation
++}
++
++func (d *preparedDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	if destination.Addr.IsLoopback() {
++		if err := d.prepare.PrepareUDP2Raw(int32(destination.Port)); err != nil {
++			return nil, err
++		}
++	}
++	return d.Dialer.DialContext(ctx, network, destination)
++}
++
++func (d *preparedDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	if destination.Addr.IsLoopback() {
++		if err := d.prepare.PrepareUDP2Raw(int32(destination.Port)); err != nil {
++			return nil, err
++		}
++	}
++	return d.Dialer.ListenPacket(ctx, destination)
++}
++
+ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.Hysteria2OutboundOptions) (adapter.Outbound, error) {
+ 	if options.TLS == nil || !options.TLS.Enabled {
+ 		return nil, C.ErrTLSRequired
+@@ -131,6 +159,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
+ 			}
+ 		}
+ 	}
++	if prepare := service.FromContext[DialPreparation](ctx); prepare != nil && options.Server == "127.0.0.1" && realmOptions == nil {
++		outboundDialer = &preparedDialer{Dialer: outboundDialer, prepare: prepare}
++	}
+ 	networkList := options.Network.Build()
+ 	client, err := hysteria2.NewClient(hysteria2.ClientOptions{
+ 		Context:            ctx,
+diff --git a/route/route.go b/route/route.go
+index 282543f7..0cf0b2b7 100644
+--- a/route/route.go
++++ b/route/route.go
+@@ -685,6 +685,9 @@ match:
+ 				fatalErr = newErr
+ 				return
+ 			}
++			if action.OverrideDestination && metadata.SniffError == nil && M.IsDomainName(metadata.Domain) {
++				metadata.Destination = M.Socksaddr{Fqdn: metadata.Domain, Port: metadata.Destination.Port}
++			}
+ 		case *R.RuleActionResolve:
+ 			fatalErr = r.actionResolve(ctx, metadata, action)
+ 			if fatalErr != nil {
+diff --git a/route/rule/rule_action.go b/route/rule/rule_action.go
+index 39fe55a9..8c18e2ef 100644
+--- a/route/rule/rule_action.go
++++ b/route/rule/rule_action.go
+@@ -81,8 +81,9 @@ func NewRuleAction(logger logger.ContextLogger, action option.RuleAction) (adapt
+ 		return &RuleActionHijackDNS{}, nil
+ 	case C.RuleActionTypeSniff:
+ 		sniffAction := &RuleActionSniff{
+-			SnifferNames: action.SniffOptions.Sniffer,
+-			Timeout:      time.Duration(action.SniffOptions.Timeout),
++			OverrideDestination: action.SniffOptions.OverrideDestination,
++			SnifferNames:        action.SniffOptions.Sniffer,
++			Timeout:             time.Duration(action.SniffOptions.Timeout),
+ 		}
+ 		return sniffAction, sniffAction.build()
+ 	case C.RuleActionTypeResolve:
+@@ -463,10 +464,11 @@ func (r *RuleActionHijackDNS) String() string {
+ }
+ 
+ type RuleActionSniff struct {
+-	SnifferNames   []string
+-	StreamSniffers []sniff.StreamSniffer
+-	PacketSniffers []sniff.PacketSniffer
+-	Timeout        time.Duration
++	OverrideDestination bool
++	SnifferNames        []string
++	StreamSniffers      []sniff.StreamSniffer
++	PacketSniffers      []sniff.PacketSniffer
++	Timeout             time.Duration
+ }
+ 
+ func (r *RuleActionSniff) Type() string {
