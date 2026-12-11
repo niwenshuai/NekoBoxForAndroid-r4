@@ -85,6 +85,7 @@ type BoxInstance struct {
 }
 
 type UDP2RawDialer interface {
+	ManagesUDP2Raw(port int32) bool
 	PrepareUDP2Raw(port int32) error
 }
 

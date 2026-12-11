@@ -1,5 +1,6 @@
 package io.nekohasekai.sagernet.bg
 
+import android.os.SystemClock
 import io.nekohasekai.sagernet.fmt.Udp2RawConfig
 import io.nekohasekai.sagernet.ktx.Logs
 import kotlinx.coroutines.runBlocking
@@ -8,21 +9,33 @@ import java.io.Closeable
 
 internal class Udp2RawManager(configs: List<Udp2RawConfig>, private val resetOutbound: (String) -> Unit) :
     UDP2RawDialer, Closeable {
+    private companion object {
+        const val MIN_RESTART_INTERVAL_MS = 2_000L
+    }
+
     private class Relay(val config: Udp2RawConfig) {
         var session: Udp2RawSession? = null
         var sourcePort = 0
+        var startedAt = 0L
     }
 
     private val relays = configs.associate { it.localPort to Relay(it) }
     @Volatile private var closed = false
 
+    override fun managesUDP2Raw(port: Int): Boolean = port in relays
+
     override fun prepareUDP2Raw(port: Int) {
         val relay = relays[port] ?: return
         synchronized(relay) {
             check(!closed) { "udp2raw transport is closed" }
-            if (relay.session?.isAlive() == true) return
-            relay.session?.close()
+            val previous = relay.session
+            // sing-quic serializes new handshakes. Recycle an old relay even if its process
+            // is alive, since its TCP tuple can have stopped receiving replies.
+            if (previous?.isAlive() == true &&
+                SystemClock.elapsedRealtime() - relay.startedAt < MIN_RESTART_INTERVAL_MS
+            ) return
             relay.session = null
+            previous?.close()
 
             val session = runBlocking { Udp2RawSession.start(relay.config, relay.sourcePort) }
             relay.sourcePort = session.sourcePort
@@ -31,6 +44,8 @@ internal class Udp2RawManager(configs: List<Udp2RawConfig>, private val resetOut
                 error("udp2raw transport is closed")
             }
             relay.session = session
+            relay.startedAt = SystemClock.elapsedRealtime()
+            if (previous != null) Logs.i("Recreated the FakeTCP session for a new Hysteria 2 connection")
             session.watch {
                 val unexpected = synchronized(relay) {
                     if (relay.session !== session) false else {

@@ -1,4 +1,4 @@
-# NekoBox 1.4.2 · sing-box 1.14.8 r5
+# NekoBox 1.4.2 · sing-box 1.14.8 r6
 
 本版本基于 [MatsuriDayo/NekoBoxForAndroid](https://github.com/MatsuriDayo/NekoBoxForAndroid) 的 1.4.2，应用 ID 为 `moe.nb4a.sb1148`。对应的源码、签名 ARM64 安装包和 SHA-256 校验文件在 [Releases](https://github.com/niwenshuai/NekoBoxForAndroid-r4/releases)。
 
@@ -37,7 +37,7 @@ cp "$GOPATH/bin/gomobile" "$GOPATH/bin/gomobile-matsuri"
 cp "$GOPATH/bin/gobind" "$GOPATH/bin/gobind-matsuri"
 (
   cd libcore
-  bash build.sh
+  NKMOBILE_TARGET=android/arm64 bash build.sh
 )
 nkmr_minify=0 ./gradlew --no-daemon :app:assembleOssRelease
 ```

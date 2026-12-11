@@ -118,15 +118,39 @@ index cc44c130..6971b4a2 100644
  	return h.icmpPort.PortAddresses()
  }
 diff --git a/protocol/hysteria2/outbound.go b/protocol/hysteria2/outbound.go
-index 83768102..53cf321d 100644
+index 83768102..99fdd932 100644
 --- a/protocol/hysteria2/outbound.go
 +++ b/protocol/hysteria2/outbound.go
-@@ -46,6 +46,34 @@ type Outbound struct {
- 	client *hysteria2.Client
- }
+@@ -2,6 +2,7 @@ package hysteria2
  
+ import (
+ 	"context"
++	"errors"
+ 	"net"
+ 	"net/http"
+ 	"net/netip"
+@@ -9,6 +10,7 @@ import (
+ 	"os"
+ 	"time"
+ 
++	"github.com/sagernet/quic-go"
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/adapter/outbound"
+ 	"github.com/sagernet/sing-box/common/dialer"
+@@ -42,8 +44,38 @@ var (
+ 
+ type Outbound struct {
+ 	outbound.Adapter
+-	logger logger.ContextLogger
+-	client *hysteria2.Client
++	logger     logger.ContextLogger
++	client     *hysteria2.Client
++	useUDP2Raw bool
++}
++
 +// DialPreparation lets Android start an app-managed transport on its first use.
 +type DialPreparation interface {
++	ManagesUDP2Raw(port int32) bool
 +	PrepareUDP2Raw(port int32) error
 +}
 +
@@ -151,21 +175,132 @@ index 83768102..53cf321d 100644
 +		}
 +	}
 +	return d.Dialer.ListenPacket(ctx, destination)
-+}
-+
+ }
+ 
  func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.Hysteria2OutboundOptions) (adapter.Outbound, error) {
- 	if options.TLS == nil || !options.TLS.Enabled {
- 		return nil, C.ErrTLSRequired
-@@ -131,6 +159,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
+@@ -131,6 +163,12 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
  			}
  		}
  	}
-+	if prepare := service.FromContext[DialPreparation](ctx); prepare != nil && options.Server == "127.0.0.1" && realmOptions == nil {
++	prepare := service.FromContext[DialPreparation](ctx)
++	useUDP2Raw := prepare != nil && options.Server == "127.0.0.1" &&
++		len(options.ServerPorts) == 0 && realmOptions == nil && prepare.ManagesUDP2Raw(int32(options.ServerPort))
++	if useUDP2Raw {
 +		outboundDialer = &preparedDialer{Dialer: outboundDialer, prepare: prepare}
 +	}
  	networkList := options.Network.Build()
  	client, err := hysteria2.NewClient(hysteria2.ClientOptions{
  		Context:            ctx,
+@@ -167,9 +205,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
+ 		return nil, err
+ 	}
+ 	return &Outbound{
+-		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeHysteria2, tag, networkList, options.DialerOptions),
+-		logger:  logger,
+-		client:  client,
++		Adapter:    outbound.NewAdapterWithDialerOptions(C.TypeHysteria2, tag, networkList, options.DialerOptions),
++		logger:     logger,
++		client:     client,
++		useUDP2Raw: useUDP2Raw,
+ 	}, nil
+ }
+ 
+@@ -196,7 +235,9 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination
+ 	switch N.NetworkName(network) {
+ 	case N.NetworkTCP:
+ 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
+-		return h.client.DialConn(ctx, destination)
++		return retryUDP2RawDial(ctx, h.useUDP2Raw, func() (net.Conn, error) {
++			return h.client.DialConn(ctx, destination)
++		})
+ 	case N.NetworkUDP:
+ 		conn, err := h.ListenPacket(ctx, destination)
+ 		if err != nil {
+@@ -210,7 +251,24 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination
+ 
+ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+ 	h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+-	return h.client.ListenPacket(ctx)
++	return retryUDP2RawDial(ctx, h.useUDP2Raw, func() (net.PacketConn, error) {
++		return h.client.ListenPacket(ctx)
++	})
++}
++
++func retryUDP2RawDial[T any](ctx context.Context, enabled bool, dial func() (T, error)) (T, error) {
++	conn, err := dial()
++	if !enabled || err == nil || ctx.Err() != nil {
++		return conn, err
++	}
++	var handshakeTimeout *quic.HandshakeTimeoutError
++	var idleTimeout *quic.IdleTimeoutError
++	if errors.As(err, &handshakeTimeout) || errors.As(err, &idleTimeout) || errors.Is(err, context.DeadlineExceeded) {
++		// A new QUIC offer starts a fresh FakeTCP session via the prepared dialer.
++		// Do not retry destination failures or reuse a canceled request.
++		return dial()
++	}
++	return conn, err
+ }
+ 
+ func (h *Outbound) InterfaceUpdated(ctx context.Context) {
+diff --git a/protocol/hysteria2/outbound_udp2raw_test.go b/protocol/hysteria2/outbound_udp2raw_test.go
+new file mode 100644
+index 00000000..4032668a
+--- /dev/null
++++ b/protocol/hysteria2/outbound_udp2raw_test.go
+@@ -0,0 +1,53 @@
++package hysteria2
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/sagernet/quic-go"
++)
++
++func TestRetryUDP2RawDial(t *testing.T) {
++	permanent := errors.New("authentication rejected")
++	canceled, cancel := context.WithCancel(context.Background())
++	cancel()
++	for _, tc := range []struct {
++		name    string
++		ctx     context.Context
++		enabled bool
++		first   error
++		retries bool
++	}{
++		{name: "handshake timeout", enabled: true, first: &quic.HandshakeTimeoutError{}, retries: true},
++		{name: "idle timeout", enabled: true, first: &quic.IdleTimeoutError{}, retries: true},
++		{name: "authentication deadline", enabled: true, first: context.DeadlineExceeded, retries: true},
++		{name: "permanent error", enabled: true, first: permanent},
++		{name: "ordinary Hysteria", first: &quic.HandshakeTimeoutError{}},
++		{name: "canceled", ctx: canceled, enabled: true, first: &quic.IdleTimeoutError{}},
++		{name: "success", enabled: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx := tc.ctx
++			if ctx == nil {
++				ctx = context.Background()
++			}
++			calls := 0
++			value, err := retryUDP2RawDial(ctx, tc.enabled, func() (int, error) {
++				calls++
++				if calls == 1 {
++					return 1, tc.first
++				}
++				return 2, &quic.HandshakeTimeoutError{}
++			})
++			if tc.retries {
++				var timeout *quic.HandshakeTimeoutError
++				if calls != 2 || value != 2 || !errors.As(err, &timeout) {
++					t.Fatalf("retry returned (%d, %v) after %d calls", value, err, calls)
++				}
++			} else if calls != 1 || value != 1 || err != tc.first {
++				t.Fatalf("dial returned (%d, %v) after %d calls", value, err, calls)
++			}
++		})
++	}
++}
 diff --git a/route/route.go b/route/route.go
 index 282543f7..0cf0b2b7 100644
 --- a/route/route.go
