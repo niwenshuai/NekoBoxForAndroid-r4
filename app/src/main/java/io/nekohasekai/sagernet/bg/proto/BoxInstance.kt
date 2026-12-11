@@ -51,6 +51,8 @@ abstract class BoxInstance(
     }
 
     protected open suspend fun loadConfig() {
+        runCatching { Libcore.nekoLogConfigure(DataStore.logBufSize, DataStore.logLevel) }
+            .onFailure(Logs::w)
         val manager = config.udp2raw.takeIf { it.isNotEmpty() }?.let {
             Udp2RawManager(it) { tag ->
                 if (::box.isInitialized) box.resetUDP2RawOutbound(tag)

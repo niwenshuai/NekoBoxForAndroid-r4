@@ -81,6 +81,42 @@ index 5c807d67..9834c9d4 100644
  	ClientCertificate          badoption.Listable[string]          `json:"client_certificate,omitempty"`
  	ClientCertificatePath      string                              `json:"client_certificate_path,omitempty"`
  	ClientKey                  badoption.Listable[string]          `json:"client_key,omitempty"`
+diff --git a/protocol/direct/outbound.go b/protocol/direct/outbound.go
+index cc44c130..6971b4a2 100644
+--- a/protocol/direct/outbound.go
++++ b/protocol/direct/outbound.go
+@@ -215,7 +215,7 @@ func (h *Outbound) ListenPacketWithDestination(ctx context.Context, destination
+ 
+ func (h *Outbound) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
+ 	if network == N.NetworkICMP && h.icmpPort != nil {
+-		if h.isMyLoopbackAddress(destination) {
++		if h.isMyLoopbackAddress(destination) || h.ownsPlatformTUNAddress(destination) {
+ 			h.logger.Error("reject ", network, " connection to ", destination, ": loopback connection to TUN range")
+ 			return adapter.PreMatchReject
+ 		}
+@@ -224,6 +224,22 @@ func (h *Outbound) PreMatchFlow(network string, destination netip.Addr) adapter.
+ 	return adapter.PreMatchContinue
+ }
+ 
++func (h *Outbound) ownsPlatformTUNAddress(destination netip.Addr) bool {
++	platform := service.FromContext[adapter.PlatformInterface](h.ctx)
++	provider, ok := platform.(interface {
++		MyInterfacePrefixes() []netip.Prefix
++	})
++	if !ok {
++		return false
++	}
++	for _, prefix := range provider.MyInterfacePrefixes() {
++		if prefix.Contains(destination) {
++			return true
++		}
++	}
++	return false
++}
++
+ func (h *Outbound) PortAddresses() (netip.Addr, netip.Addr) {
+ 	return h.icmpPort.PortAddresses()
+ }
 diff --git a/protocol/hysteria2/outbound.go b/protocol/hysteria2/outbound.go
 index 83768102..53cf321d 100644
 --- a/protocol/hysteria2/outbound.go

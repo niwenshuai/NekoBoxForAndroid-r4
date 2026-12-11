@@ -25,6 +25,7 @@ import (
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/constant"
+	sblog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
@@ -116,11 +117,24 @@ func NewSingBoxInstanceWithUDP2Raw(config string, localTransport LocalDNSTranspo
 		return nil, err
 	}
 
+	level := appLogLevel()
+	if options.Log == nil {
+		options.Log = &option.LogOptions{}
+	}
+	if options.Log.Level != "" {
+		level, err = sblog.ParseLevel(options.Log.Level)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+	} else {
+		options.Log.Level = sblog.FormatLevel(level)
+	}
 	// create box
 	instance, err := box.New(box.Options{
 		Options:           options,
 		Context:           ctx,
-		PlatformLogWriter: boxPlatformLogWriter,
+		PlatformLogWriter: &boxPlatformLogWriterWrapper{level: level},
 	})
 	if err != nil {
 		cancel()

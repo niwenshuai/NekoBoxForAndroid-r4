@@ -1,6 +1,6 @@
-# NekoBox · sing-box 1.14.8 r4
+# NekoBox · sing-box 1.14.8 r5
 
-本仓库发布基于上游 NekoBoxForAndroid 的 Android 修改版。[下载签名 APK](https://github.com/niwenshuai/NekoBoxForAndroid-r4/releases/tag/v1.4.2-sb1.14.8-r4) · [构建说明](BUILD.md)
+本仓库发布基于上游 NekoBoxForAndroid 的 Android 修改版。[下载签名 APK](https://github.com/niwenshuai/NekoBoxForAndroid-r4/releases/tag/v1.4.2-sb1.14.8-r5) · [构建说明](BUILD.md)
 
 ---
 

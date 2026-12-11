@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"libcore/procfs"
 	"net/netip"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 
-	"github.com/matsuridayo/libneko/neko_log"
 	"github.com/sagernet/sing-box/adapter"
 	sblog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -21,7 +22,8 @@ import (
 )
 
 type boxPlatformInterfaceWrapper struct {
-	tunAddresses []netip.Addr
+	tunAccess   sync.RWMutex
+	tunPrefixes []netip.Prefix
 }
 
 func (w *boxPlatformInterfaceWrapper) ReadWIFIState(_ context.Context) adapter.WIFIState {
@@ -32,7 +34,7 @@ func (w *boxPlatformInterfaceWrapper) ReadWIFIState(_ context.Context) adapter.W
 	}
 }
 
-func (w *boxPlatformInterfaceWrapper) Initialize(n adapter.NetworkManager) error {
+func (w *boxPlatformInterfaceWrapper) Initialize(adapter.NetworkManager) error {
 	return nil
 }
 
@@ -105,12 +107,19 @@ func (w *boxPlatformInterfaceWrapper) OpenInterface(options *tun.Options, platfo
 		syscall.Close(tunFd)
 		return nil, err
 	}
-	for _, prefix := range options.Inet4Address {
-		w.tunAddresses = append(w.tunAddresses, prefix.Addr())
+	name, err := device.Name()
+	if err != nil {
+		device.Close()
+		return nil, fmt.Errorf("read Android TUN name: %w", err)
 	}
-	for _, prefix := range options.Inet6Address {
-		w.tunAddresses = append(w.tunAddresses, prefix.Addr())
+	options.Name = name
+	if monitor := options.InterfaceMonitor; monitor != nil {
+		monitor.RegisterMyInterface(name)
 	}
+	w.tunAccess.Lock()
+	w.tunPrefixes = append(w.tunPrefixes, options.Inet4Address...)
+	w.tunPrefixes = append(w.tunPrefixes, options.Inet6Address...)
+	w.tunAccess.Unlock()
 	return device, nil
 }
 
@@ -118,7 +127,21 @@ func (w *boxPlatformInterfaceWrapper) UsePlatformInterface() bool { return true 
 func (w *boxPlatformInterfaceWrapper) ProcessPlatformOptions(option.TunPlatformOptions) error {
 	return nil
 }
-func (w *boxPlatformInterfaceWrapper) MyInterfaceAddress() []netip.Addr { return w.tunAddresses }
+func (w *boxPlatformInterfaceWrapper) MyInterfaceAddress() []netip.Addr {
+	prefixes := w.MyInterfacePrefixes()
+	addresses := make([]netip.Addr, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		addresses = append(addresses, prefix.Addr())
+	}
+	return addresses
+}
+
+// MyInterfacePrefixes supplies the Android VPN ranges without a privileged netlink query.
+func (w *boxPlatformInterfaceWrapper) MyInterfacePrefixes() []netip.Prefix {
+	w.tunAccess.RLock()
+	defer w.tunAccess.RUnlock()
+	return slices.Clone(w.tunPrefixes)
+}
 
 func (w *boxPlatformInterfaceWrapper) UsePlatformDefaultInterfaceMonitor() bool { return true }
 func (w *boxPlatformInterfaceWrapper) CreateDefaultInterfaceMonitor(logger.Logger) tun.DefaultInterfaceMonitor {
@@ -204,15 +227,17 @@ func (w *boxPlatformInterfaceWrapper) FindConnectionOwner(request *adapter.FindC
 // 日志
 
 type boxPlatformLogWriterWrapper struct {
+	level sblog.Level
 }
-
-var boxPlatformLogWriter sblog.PlatformWriter = &boxPlatformLogWriterWrapper{}
 
 func (w *boxPlatformLogWriterWrapper) DisableColors() bool { return true }
 
 func (w *boxPlatformLogWriterWrapper) WriteMessage(level uint8, message string) {
+	if level > w.level || appLog == nil {
+		return
+	}
 	if !strings.HasSuffix(message, "\n") {
 		message += "\n"
 	}
-	neko_log.LogWriter.Write([]byte(message))
+	_, _ = appLog.Write([]byte(message))
 }

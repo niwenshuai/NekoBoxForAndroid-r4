@@ -13,12 +13,15 @@ import android.view.ViewGroup
 import androidx.appcompat.widget.Toolbar
 import androidx.core.view.ViewCompat
 import androidx.core.view.doOnLayout
+import androidx.lifecycle.lifecycleScope
 import io.nekohasekai.sagernet.R
 import io.nekohasekai.sagernet.databinding.LayoutLogcatBinding
 import io.nekohasekai.sagernet.ktx.*
 import io.nekohasekai.sagernet.widget.ListListener
 import libcore.Libcore
+import kotlinx.coroutines.launch
 import moe.matsuri.nb4a.utils.SendLog
+import java.io.IOException
 
 class LogcatFragment : ToolbarFragment(R.layout.layout_logcat),
     Toolbar.OnMenuItemClickListener {
@@ -104,8 +107,12 @@ class LogcatFragment : ToolbarFragment(R.layout.layout_logcat),
 
             R.id.action_send_logcat -> {
                 val context = requireContext()
-                runOnDefaultDispatcher {
-                    SendLog.sendLog(context, "NB4A")
+                viewLifecycleOwner.lifecycleScope.launch {
+                    try {
+                        SendLog.sendLog(context, "NB4A")
+                    } catch (error: IOException) {
+                        snackbar(error.readableMessage).show()
+                    }
                 }
             }
 

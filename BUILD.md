@@ -1,4 +1,4 @@
-# NekoBox 1.4.2 · sing-box 1.14.8 r4
+# NekoBox 1.4.2 · sing-box 1.14.8 r5
 
 本版本基于 [MatsuriDayo/NekoBoxForAndroid](https://github.com/MatsuriDayo/NekoBoxForAndroid) 的 1.4.2，应用 ID 为 `moe.nb4a.sb1148`。对应的源码、签名 ARM64 安装包和 SHA-256 校验文件在 [Releases](https://github.com/niwenshuai/NekoBoxForAndroid-r4/releases)。
 
