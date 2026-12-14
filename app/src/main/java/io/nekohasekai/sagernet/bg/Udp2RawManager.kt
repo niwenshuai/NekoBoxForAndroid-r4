@@ -3,6 +3,9 @@ package io.nekohasekai.sagernet.bg
 import android.os.SystemClock
 import io.nekohasekai.sagernet.fmt.Udp2RawConfig
 import io.nekohasekai.sagernet.ktx.Logs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import libcore.UDP2RawDialer
 import java.io.Closeable
@@ -20,6 +23,7 @@ internal class Udp2RawManager(configs: List<Udp2RawConfig>, private val resetOut
     }
 
     private val relays = configs.associate { it.localPort to Relay(it) }
+    private val pendingStarts = SupervisorJob()
     @Volatile private var closed = false
 
     override fun managesUDP2Raw(port: Int): Boolean = port in relays
@@ -37,7 +41,16 @@ internal class Udp2RawManager(configs: List<Udp2RawConfig>, private val resetOut
             relay.session = null
             previous?.close()
 
-            val session = runBlocking { Udp2RawSession.start(relay.config, relay.sourcePort) }
+            var prepared: Udp2RawSession? = null
+            val session = try {
+                runBlocking(pendingStarts + Dispatchers.IO) {
+                    Udp2RawSession.start(relay.config, relay.sourcePort).also { prepared = it }
+                }
+            } catch (e: CancellationException) {
+                // A completed handshake can race with cancellation before runBlocking returns.
+                prepared?.close()
+                throw e
+            }
             relay.sourcePort = session.sourcePort
             if (closed) {
                 session.close()
@@ -78,6 +91,7 @@ internal class Udp2RawManager(configs: List<Udp2RawConfig>, private val resetOut
 
     override fun close() {
         closed = true
+        pendingStarts.cancel()
         relays.values.forEach(::stop)
     }
 }

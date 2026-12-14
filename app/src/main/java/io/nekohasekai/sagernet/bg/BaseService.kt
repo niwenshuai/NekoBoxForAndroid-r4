@@ -26,6 +26,7 @@ import libcore.Libcore
 import moe.matsuri.nb4a.Protocols
 import moe.matsuri.nb4a.utils.Util
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.UnknownHostException
 
 class BaseService {
@@ -202,22 +203,23 @@ class BaseService {
             else startService(Intent(this, javaClass))
         }
 
-        fun killProcesses() {
-            data.proxy?.close()
-            wakeLock?.apply {
-                release()
-                wakeLock = null
-            }
-            runOnDefaultDispatcher {
+        suspend fun killProcesses() {
+            try {
+                data.proxy?.close()
+            } finally {
+                wakeLock?.apply {
+                    release()
+                    wakeLock = null
+                }
                 DefaultNetworkListener.stop(this)
             }
         }
 
         fun stopRunner(restart: Boolean = false, msg: String? = null) {
+            if (data.state == State.Stopping) return
             DataStore.baseService = null
             DataStore.vpnService = null
 
-            if (data.state == State.Stopping) return
             data.notification?.destroy()
             data.notification = null
             this as Service
@@ -226,21 +228,17 @@ class BaseService {
 
             runOnMainDispatcher {
                 data.connectingJob?.cancelAndJoin() // ensure stop connecting first
-                // we use a coroutineScope here to allow clean-up in parallel
-                coroutineScope {
-                    killProcesses()
-                    val data = data
-                    if (data.closeReceiverRegistered) {
-                        unregisterReceiver(data.receiver)
-                        data.closeReceiverRegistered = false
-                    }
-                    data.proxy = null
+                val cleanupError = runCatching { onIoDispatcher { killProcesses() } }
+                    .onFailure { Logs.w(it) }.exceptionOrNull()
+                if (data.closeReceiverRegistered) {
+                    unregisterReceiver(data.receiver)
+                    data.closeReceiverRegistered = false
                 }
+                data.proxy = null
 
-                // change the state
-                data.changeState(State.Stopped, msg)
+                data.changeState(State.Stopped, msg ?: cleanupError?.readableMessage)
                 // stop the service if nothing has bound to it
-                if (restart) startRunner() else {
+                if (restart && cleanupError == null) startRunner() else {
                     stopSelf()
                 }
             }
@@ -255,6 +253,7 @@ class BaseService {
 
         suspend fun preInit() {
             var previous: Triple<Network, String?, Set<Inet4Address>>? = null
+            var previousIPv6 = emptySet<Inet6Address>()
             DefaultNetworkListener.start(this) { network, properties ->
                 val link = properties ?: network?.let(SagerNet.connectivity::getLinkProperties)
                 val current = if (network != null && link != null) Triple(
@@ -262,16 +261,24 @@ class BaseService {
                     link.interfaceName,
                     link.linkAddresses.mapNotNull { it.address as? Inet4Address }.toSet(),
                 ) else null
+                val ipv6 = link?.linkAddresses.orEmpty().map { it.address }
+                    .filterIsInstance<Inet6Address>().filterNot { it.isLinkLocalAddress }.toSet()
                 val old = previous
+                val networkChanged = old != null && old != current
+                // New temporary IPv6 addresses can appear while an existing session is still usable.
+                val ipv6Changed = old != null && (
+                    (previousIPv6.isEmpty() && ipv6.isNotEmpty()) || !ipv6.containsAll(previousIPv6)
+                )
                 previous = current
+                previousIPv6 = ipv6
                 upstreamInterfaceName = link?.interfaceName
                 SagerNet.underlyingNetwork = network
                 DataStore.vpnService?.updateUnderlyingNetwork()
-                if (old != null && old != current) {
+                if (networkChanged || ipv6Changed) {
                     val instance = data.proxy
                     runOnDefaultDispatcher {
                         instance?.rebindUdp2Raw()
-                        if (DataStore.networkChangeResetConnections && instance === data.proxy) {
+                        if (networkChanged && DataStore.networkChangeResetConnections && instance === data.proxy) {
                             Libcore.resetAllConnections(true)
                         }
                     }
@@ -297,10 +304,9 @@ class BaseService {
         }
 
         fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-            DataStore.baseService = this
-
             val data = data
             if (data.state != State.Stopped) return Service.START_NOT_STICKY
+            DataStore.baseService = this
             val profile = SagerDatabase.proxyDao.getById(DataStore.selectedProxy)
             this as Context
             if (profile == null) { // gracefully shutdown: https://stackoverflow.com/q/47337857/2245107
@@ -343,7 +349,7 @@ class BaseService {
             }
 
             data.changeState(State.Connecting)
-            runOnMainDispatcher {
+            val connecting = GlobalScope.launch(Dispatchers.Main.immediate, start = CoroutineStart.LAZY) {
                 try {
                     data.notification = createNotification(ServiceNotification.genTitle(profile))
 
@@ -383,6 +389,8 @@ class BaseService {
                     data.connectingJob = null
                 }
             }
+            data.connectingJob = connecting
+            connecting.start()
             return Service.START_NOT_STICKY
         }
     }

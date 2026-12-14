@@ -23,7 +23,7 @@ object LocalResolverImpl : LocalDNSTransport {
 
     private const val RCODE_NXDOMAIN = 3
 
-    private fun underlyingNetwork(): Network? {
+    internal fun underlyingNetwork(): Network? {
         val manager = SagerNet.connectivity
         fun usable(network: Network): Boolean = manager.getNetworkCapabilities(network)?.let {
             it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&

@@ -1,22 +1,63 @@
 diff --git a/android_session.h b/android_session.h
 new file mode 100644
-index 0000000..18c6208
+index 0000000..81f7803
 --- /dev/null
 +++ b/android_session.h
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,152 @@
 +#ifndef UDP2RAW_ANDROID_SESSION_H
 +#define UDP2RAW_ANDROID_SESSION_H
 +
++#include <android/multinetwork.h>
++#include <arpa/nameser.h>
 +#include <fstream>
++#include <poll.h>
 +#include <sstream>
 +
 +static pid_t android_owner_pid;
 +static std::string android_owner_start;
 +static int android_lease_fd = -1;
 +static std::string android_session_dir;
++static std::string android_firewall;
 +static std::string android_rule_args;
 +static bool android_rule_added;
 +static ev_timer android_owner_timer;
++
++static int android_resolve_host(const char *handle, const char *host) {
++    char *end = nullptr;
++    const net_handle_t network = strtoull(handle, &end, 10);
++    if (network == 0 || *end != '\0') return 2;
++    // Resolve on behalf of the same root process that will use the physical network.
++    const int flags = ANDROID_RESOLV_NO_CACHE_STORE | ANDROID_RESOLV_NO_CACHE_LOOKUP;
++    const int types[] = {ns_t_a, ns_t_aaaa};
++    struct pollfd queries[] = {
++        {android_res_nquery(network, host, ns_c_in, types[0], flags), POLLIN, 0},
++        {android_res_nquery(network, host, ns_c_in, types[1], flags), POLLIN, 0},
++    };
++    for (size_t i = 0; i < 2; ++i) {
++        auto &query = queries[i];
++        if (query.fd < 0) continue;
++        if (poll(&query, 1, 5000) <= 0 || !(query.revents & POLLIN)) {
++            android_res_cancel(query.fd);
++            continue;
++        }
++        uint8_t packet[4096];
++        int rcode = 0;
++        const int size = android_res_nresult(query.fd, &rcode, packet, sizeof(packet));
++        ns_msg message;
++        if (size <= 0 || rcode != ns_r_noerror || ns_initparse(packet, size, &message) != 0) continue;
++        const int family = types[i] == ns_t_a ? AF_INET : AF_INET6;
++        const size_t address_size = family == AF_INET ? sizeof(in_addr) : sizeof(in6_addr);
++        for (int n = 0; n < ns_msg_count(message, ns_s_an); ++n) {
++            ns_rr record;
++            if (ns_parserr(&message, ns_s_an, n, &record) != 0) break;
++            if (ns_rr_type(record) != types[i] || ns_rr_class(record) != ns_c_in ||
++                ns_rr_rdlen(record) != address_size) continue;
++            char address[INET6_ADDRSTRLEN];
++            if (inet_ntop(family, ns_rr_rdata(record), address, sizeof(address))) puts(address);
++        }
++    }
++    return 0;
++}
 +
 +static std::string android_process_start(pid_t pid) {
 +    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
@@ -35,7 +76,7 @@ index 0000000..18c6208
 +
 +static void android_cleanup_session() {
 +    if (android_rule_added) {
-+        const std::string cmd = "/system/bin/iptables -w 5 -D INPUT " + android_rule_args;
++        const std::string cmd = android_firewall + " -w 5 -D INPUT " + android_rule_args;
 +        system(cmd.c_str());
 +    }
 +    if (!android_session_dir.empty()) {
@@ -68,7 +109,8 @@ index 0000000..18c6208
 +    const std::string allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 +    const auto iface = std::string(dev);
 +    const auto address = std::string(remote_addr.get_ip());
-+    struct in_addr parsed_address {};
++    const int family = remote_addr.get_type();
++    struct in6_addr parsed_address {};
 +    char *end = nullptr;
 +    const long pid = owner == nullptr ? 0 : strtol(owner, &end, 10);
 +    if (program_mode != client_mode || raw_mode != mode_faketcp || geteuid() != 0 ||
@@ -76,7 +118,8 @@ index 0000000..18c6208
 +        path.compare(0, prefix.size(), prefix) != 0 || path.size() != prefix.size() + 8 ||
 +        path.find_first_not_of(allowed, prefix.size()) != std::string::npos ||
 +        iface.empty() || iface.find_first_not_of(allowed + "_.-") != std::string::npos ||
-+        inet_pton(AF_INET, address.c_str(), &parsed_address) != 1 ||
++        (family != AF_INET && family != AF_INET6) ||
++        inet_pton(family, address.c_str(), &parsed_address) != 1 ||
 +        source_port < 1 || source_port > 65535) {
 +        mylog(log_error, "Invalid NekoBox FakeTCP session\n");
 +        myexit(1);
@@ -101,7 +144,8 @@ index 0000000..18c6208
 +        " --sport " + std::to_string(remote_addr.get_port()) +
 +        " --dport " + std::to_string(source_port) +
 +        " -m comment --comment nekobox-udp2raw-" + std::to_string(getpid()) + " -j DROP";
-+    const std::string cmd = "/system/bin/iptables -w 5 -I INPUT 1 " + android_rule_args;
++    android_firewall = family == AF_INET6 ? "/system/bin/ip6tables" : "/system/bin/iptables";
++    const std::string cmd = android_firewall + " -w 5 -I INPUT 1 " + android_rule_args;
 +    if (system(cmd.c_str()) != 0) {
 +        mylog(log_error, "Cannot install NekoBox FakeTCP input rule\n");
 +        myexit(1);
@@ -166,7 +210,7 @@ index 8fea0e4..8f2c3a9 100644
  }
  /*
 diff --git a/main.cpp b/main.cpp
-index d2d0802..3d4b497 100644
+index d2d0802..0de8e4a 100644
 --- a/main.cpp
 +++ b/main.cpp
 @@ -7,6 +7,10 @@
@@ -180,7 +224,19 @@ index d2d0802..3d4b497 100644
  void sigpipe_cb(struct ev_loop *l, ev_signal *w, int revents) {
      mylog(log_info, "got sigpipe, ignored");
  }
-@@ -55,6 +59,9 @@ int main(int argc, char *argv[]) {
+@@ -25,6 +29,11 @@ int client_event_loop();
+ int server_event_loop();
+ 
+ int main(int argc, char *argv[]) {
++#ifdef __ANDROID__
++    if (argc == 4 && strcmp(argv[1], "--neko-resolve") == 0) {
++        return android_resolve_host(argv[2], argv[3]);
++    }
++#endif
+     assert(sizeof(unsigned short) == 2);
+     assert(sizeof(unsigned int) == 4);
+     assert(sizeof(unsigned long long) == 8);
+@@ -55,6 +64,9 @@ int main(int argc, char *argv[]) {
  
          ev_signal_init(&signal_watcher_sigint, sigint_cb, SIGINT);
          ev_signal_start(loop, &signal_watcher_sigint);

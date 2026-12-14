@@ -229,10 +229,11 @@ abstract class BoxInstance(
         if (::processes.isInitialized) processes.close(GlobalScope + Dispatchers.IO)
 
         try {
-            if (::box.isInitialized) box.close()
-        } finally {
+            // Cancel first-use FakeTCP dials before waiting for the Go core to shut down.
             udp2raw?.close()
+        } finally {
             udp2raw = null
+            if (::box.isInitialized) box.close()
         }
     }
 

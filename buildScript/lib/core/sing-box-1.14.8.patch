@@ -302,10 +302,23 @@ index 00000000..4032668a
 +	}
 +}
 diff --git a/route/route.go b/route/route.go
-index 282543f7..0cf0b2b7 100644
+index 282543f7..eb465f56 100644
 --- a/route/route.go
 +++ b/route/route.go
-@@ -685,6 +685,9 @@ match:
+@@ -430,6 +430,12 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+ 			}
+ 			return adapter.PreMatchResult{Action: adapter.PreMatchHijackDNS}
+ 		case *R.RuleActionResolve:
++			if metadata.InboundType == C.TypeTun && metadata.Destination.IsDomain() &&
++				(metadata.Network == N.NetworkTCP || metadata.Network == N.NetworkUDP) {
++				// TUN calls PreMatch synchronously as it reads packets. Let the
++				// connection handler resolve the name and evaluate the rest of the rules.
++				return continueResult
++			}
+ 			resolveErr := r.actionResolve(adapter.WithContext(ctx, &metadata), &metadata, action)
+ 			if resolveErr != nil {
+ 				r.logger.DebugContext(ctx, "pre-match[", currentRuleIndex, "] ", currentRule, " => ", action, ": ", resolveErr)
+@@ -685,6 +691,9 @@ match:
  				fatalErr = newErr
  				return
  			}
@@ -315,6 +328,81 @@ index 282543f7..0cf0b2b7 100644
  		case *R.RuleActionResolve:
  			fatalErr = r.actionResolve(ctx, metadata, action)
  			if fatalErr != nil {
+diff --git a/route/route_prematch_test.go b/route/route_prematch_test.go
+new file mode 100644
+index 00000000..1040fe0b
+--- /dev/null
++++ b/route/route_prematch_test.go
+@@ -0,0 +1,69 @@
++package route
++
++import (
++	"context"
++	"net/netip"
++	"testing"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	R "github.com/sagernet/sing-box/route/rule"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++func TestTUNPreMatchDefersDNSUntilConnectionRouting(t *testing.T) {
++	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
++		t.Run(network, func(t *testing.T) {
++			ctx := context.Background()
++			resolver := new(testDNSLookup)
++			resolve := preMatchTestRule{action: &R.RuleActionResolve{}}
++			route := preMatchTestRule{action: &R.RuleActionRoute{Outbound: "bypass"}}
++			router := &Router{
++				ctx:    ctx,
++				logger: log.NewNOPFactory().NewLogger("test"),
++				dns:    resolver,
++				rules:  []adapter.Rule{resolve, route},
++			}
++			metadata := adapter.InboundContext{
++				InboundType: C.TypeTun,
++				Network:     network,
++				Destination: M.Socksaddr{Fqdn: "example.com", Port: 443},
++			}
++
++			verdict := router.PreMatch(metadata, nil)
++			if verdict.Action != adapter.PreMatchContinue || resolver.lookups != 0 {
++				t.Fatalf("pre-match returned %v after %d DNS lookups", verdict.Action, resolver.lookups)
++			}
++			selected, _, _, _, err := router.matchRule(ctx, &metadata, nil, nil)
++			if err != nil || selected != route || resolver.lookups != 1 {
++				t.Fatalf("connection routing selected %v after %d DNS lookups, error: %v", selected, resolver.lookups, err)
++			}
++			if len(metadata.DestinationAddresses) != 1 || metadata.DestinationAddresses[0] != netip.MustParseAddr("192.0.2.1") {
++				t.Fatalf("unexpected resolved addresses: %v", metadata.DestinationAddresses)
++			}
++		})
++	}
++}
++
++type testDNSLookup struct {
++	adapter.DNSRouter
++	lookups int
++}
++
++func (r *testDNSLookup) Lookup(context.Context, string, adapter.DNSQueryOptions) ([]netip.Addr, error) {
++	r.lookups++
++	return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil
++}
++
++func (r *testDNSLookup) LookupReverseMapping(netip.Addr) (string, bool) { return "", false }
++
++type preMatchTestRule struct {
++	adapter.Rule
++	action adapter.RuleAction
++}
++
++func (r preMatchTestRule) Match(*adapter.InboundContext) bool { return true }
++func (r preMatchTestRule) Action() adapter.RuleAction         { return r.action }
++func (r preMatchTestRule) String() string                     { return "" }
 diff --git a/route/rule/rule_action.go b/route/rule/rule_action.go
 index 39fe55a9..8c18e2ef 100644
 --- a/route/rule/rule_action.go

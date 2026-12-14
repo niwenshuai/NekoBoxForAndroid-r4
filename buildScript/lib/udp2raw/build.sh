@@ -24,7 +24,7 @@ printf 'const char *gitversion = "%s";\n' "$revision" > git_version.h
     main.cpp lib/md5.cpp lib/pbkdf2-sha1.cpp lib/pbkdf2-sha256.cpp encrypt.cpp \
     log.cpp network.cpp common.cpp connection.cpp misc.cpp fd_manager.cpp \
     client.cpp server.cpp lib/aes_faster_c/aes.cpp lib/aes_faster_c/wrapper.cpp my_ev.cpp \
-    -o udp2raw
+    -landroid -o udp2raw
 "${bin%/*}/llvm-strip" udp2raw
 mkdir -p "$(dirname "$target")"
 install -m 755 udp2raw "$target"

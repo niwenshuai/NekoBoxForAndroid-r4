@@ -23,7 +23,19 @@ if [ -z "$iface" ]; then
     }')
 fi
 case "$iface" in ''|tun*|dummy*|lo|*[!A-Za-z0-9_.-]*) printf 'ERROR NETWORK\n'; exit 1 ;; esac
-source_ip=$(ip -4 route get "$remote" oif "$iface" |
+case "$remote" in
+    *:*)
+        family=-6
+        firewall=/system/bin/ip6tables
+        endpoint="[$remote]:$remote_port"
+        ;;
+    *)
+        family=-4
+        firewall=/system/bin/iptables
+        endpoint="$remote:$remote_port"
+        ;;
+esac
+source_ip=$(ip "$family" route get "$remote" oif "$iface" |
     awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1);exit}}')
 [ -n "$source_ip" ] || { printf 'ERROR NETWORK\n'; exit 1; }
 
@@ -40,7 +52,7 @@ cleanup() {
             wait "$child" 2>/dev/null || true
         fi
         # Also remove the child's exact rule when SIGKILL prevented its native cleanup.
-        /system/bin/iptables -w 5 -D INPUT -i "$iface" -p tcp -s "$remote" \
+        "$firewall" -w 5 -D INPUT -i "$iface" -p tcp -s "$remote" \
             --sport "$remote_port" --dport "$source_port" \
             -m comment --comment "nekobox-udp2raw-$child" -j DROP 2>/dev/null || true
     fi
@@ -50,7 +62,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 0' TERM HUP INT
 {
-    printf '%s\n' '-c' "-l 127.0.0.1:$local_port" "-r $remote:$remote_port" "-k $key"
+    printf '%s\n' '-c' "-l 127.0.0.1:$local_port" "-r $endpoint" "-k $key"
     printf '%s\n' '--raw-mode faketcp' '--cipher-mode aes128cfb' '--auth-mode hmac_sha1'
     printf '%s\n' '--fix-gro' '--disable-color' "--dev $iface"
     printf '%s\n' "--source-ip $source_ip" "--source-port $source_port"

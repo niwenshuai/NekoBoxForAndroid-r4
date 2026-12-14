@@ -1,4 +1,4 @@
-# NekoBox 1.4.2 · sing-box 1.14.8 r6
+# NekoBox 1.4.2 · sing-box 1.14.8 r9
 
 本版本基于 [MatsuriDayo/NekoBoxForAndroid](https://github.com/MatsuriDayo/NekoBoxForAndroid) 的 1.4.2，应用 ID 为 `moe.nb4a.sb1148`。对应的源码、签名 ARM64 安装包和 SHA-256 校验文件在 [Releases](https://github.com/niwenshuai/NekoBoxForAndroid-r4/releases)。
 
@@ -44,4 +44,4 @@ nkmr_minify=0 ./gradlew --no-daemon :app:assembleOssRelease
 
 Gradle 会从固定提交构建并打包 ARM64 的 udp2raw。已有该提交的本地 Git 检出时，可设置 `UDP2RAW_SOURCE_DIR`。构建产物在 `app/build/outputs/apk/oss/release/`，可用自己的 Android 签名密钥签名。
 
-FakeTCP 模式需要 Android 10 或以上、ARM64 和 root 权限。项目许可证及上游声明保留在 [LICENSE](LICENSE) 和 [COPYING](COPYING)。
+FakeTCP 模式需要 Android 10 或以上、ARM64 和 root 权限。使用 IPv6 时，服务端需提供对应的 IPv6 udp2raw FakeTCP 入口。项目许可证及上游声明保留在 [LICENSE](LICENSE) 和 [COPYING](COPYING)。
